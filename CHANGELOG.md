@@ -3,6 +3,18 @@
 All notable changes to this project are documented in this file.
 
 
+## [2.5.0] - 2026-12-09
+
+### Added
+
+- Terminal paging for variables and `eval` results, with next-page, stop and show-all actions.
+- YAML variable output through `vy` / `varsy` (including `!` variants) and expression output through `ey` / `evaly`.
+
+### Fixed
+
+- Pager hotkeys act immediately without Enter, including uppercase and Russian keyboard equivalents (`т`, `й`, `ф`).
+- A failure evaluating an individual key in a lazy mapping (such as a Vault lookup inside `hostvars`) is displayed alongside that key, preserving other variables and repeated `vars` calls.
+
 ## [2.4.0] - 2026-12-09
 
 ### Added

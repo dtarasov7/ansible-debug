@@ -2,7 +2,7 @@
 
 [English](UserGuide.md) | [Русский](UserGuide-ru.md)
 
-This guide describes installation, daily use, variable inspection, runtime variable changes, security considerations, and troubleshooting for `inspect_step` version 2.4.0.
+This guide describes installation, daily use, variable inspection, runtime variable changes, security considerations, and troubleshooting for `inspect_step` version 2.5.0.
 
 ## 1. Purpose
 
@@ -116,7 +116,7 @@ ansible-playbook -i inventory playbook.yml --limit web --step
 At strategy initialization, the following line is printed once per `ansible-playbook` process:
 
 ```text
-inspect_step version 2.4.0
+inspect_step version 2.5.0
 Ansible compatibility: ansible-core 2.13.13 is the primary tested version (technical range 2.12-2.13).
 ```
 
@@ -199,6 +199,31 @@ The failure prompt has its own commands:
 | `a`, `abort` | Keep standard Ansible failure behavior for affected hosts |
 
 An unknown inspector command or an inspection operation error does not terminate the playbook. The inspector remains on the current task and waits for another command. This statement does not mean that an executed Ansible task failure is ignored automatically; the failure must be handled by the playbook or explicitly accepted through `inspect-failure>`.
+
+To evaluate a Jinja variable, use `eval {{ variable_name }}` or `v {{ variable_name }}`. The command `v variable_name` shows its source value. In a full `vars` listing, failures reading individual keys, including lazy evaluation inside `hostvars`, appear as `<ERROR: ...>` while the remaining keys are displayed. Repeated calls display the values and errors again.
+
+Use `vy` / `varsy` and `ey` / `evaly` for YAML output:
+
+```text
+vy config
+varsy glob=app_* host=web01 depth=2
+vy {{ config }}
+vy! config
+ey {{ config }}
+evaly {{ config }} host=web01
+```
+
+`vy` and `varsy` accept the same selectors, `host=HOST` and `depth=N` as `vars`. Append `!` to disable secret masking. `ey` and `evaly` evaluate expressions with lookups disabled and display YAML without masking, following `eval` behavior.
+
+
+
+Long terminal output from `vars` / `v` / `var`, `varsy` / `vy` and `eval` / `e` / `evaly` / `ey` is paginated according to terminal height. At `-- More --`, press an action key. Actions take effect immediately without Enter, in either case and with the Russian keyboard layout:
+
+- Enter, Space, `n` / `N` or `т` / `Т` displays the next screen.
+- `q` / `Q` or `й` / `Й` stops the listing and returns to `inspect-step>`.
+- `a` / `A` or `ф` / `Ф` displays all remaining output without pauses.
+
+Short output appears immediately. Redirected output is displayed without interactive pauses.
 
 ## 8. Controlling task execution
 

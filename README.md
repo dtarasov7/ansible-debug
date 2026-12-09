@@ -4,7 +4,7 @@
 
 `inspect_step` is an interactive strategy plugin for debugging Ansible playbooks and roles before each task is executed. It extends Ansible's `linear` strategy.
 
-Current version: **2.4.0**.
+Current version: **2.5.0**.
 
 Choose the implementation for your installed **ansible-core** version:
 
@@ -78,7 +78,7 @@ Run the playbook with `--step`:
 ansible-playbook -i inventory playbook.yml --limit web01 --step
 ```
 
-At startup, the plugin prints `inspect_step version 2.4.0` and the Ansible compatibility status. Before each executable task it displays the task definition and opens the `inspect-step>` prompt.
+At startup, the plugin prints `inspect_step version 2.5.0` and the Ansible compatibility status. Before each executable task it displays the task definition and opens the `inspect-step>` prompt.
 
 When a task or loop item is skipped, the inspector immediately prints a cyan `skipping: [HOST]` line with the task name and available reason (`skip_reason`, `false_condition`, `msg`). Older Ansible versions show the task's `when` list when `false_condition` is unavailable. This works without `-v`, including with `display_skipped_hosts=false`; `no_log` results remain censored.
 
@@ -134,6 +134,31 @@ h | help | ?                    display command help
 `r!` and `run!` execute only the selected task with its task-level `no_log` disabled. The inspector prints a warning because results, arguments, diffs, and secrets can reach stdout and callback logs. Module arguments independently marked `no_log` by a module may remain sanitized.
 
 After an unhandled task failure, `inspect-failure>` offers `i | ignore` to continue with the current step setting, `c | continue` to continue without normal task stops, or `a | abort` to preserve standard Ansible failure behavior.
+
+To evaluate a Jinja variable, use `eval {{ variable_name }}` or `v {{ variable_name }}`. The command `v variable_name` shows its source value. In a full `vars` listing, failures reading individual keys, including lazy evaluation inside `hostvars`, appear as `<ERROR: ...>` while the remaining keys are displayed. Repeated calls display the values and errors again.
+
+Use `vy` / `varsy` and `ey` / `evaly` for YAML output:
+
+```text
+vy config
+varsy glob=app_* host=web01 depth=2
+vy {{ config }}
+vy! config
+ey {{ config }}
+evaly {{ config }} host=web01
+```
+
+`vy` and `varsy` accept the same selectors, `host=HOST` and `depth=N` as `vars`. Append `!` to disable secret masking. `ey` and `evaly` evaluate expressions with lookups disabled and display YAML without masking, following `eval` behavior.
+
+
+
+Long terminal output from `vars` / `v` / `var`, `varsy` / `vy` and `eval` / `e` / `evaly` / `ey` is paginated according to terminal height. At `-- More --`, press an action key. Actions take effect immediately without Enter, in either case and with the Russian keyboard layout:
+
+- Enter, Space, `n` / `N` or `т` / `Т` displays the next screen.
+- `q` / `Q` or `й` / `Й` stops the listing and returns to `inspect-step>`.
+- `a` / `A` or `ф` / `Ф` displays all remaining output without pauses.
+
+Short output appears immediately. Redirected output is displayed without interactive pauses.
 
 ## Check mode
 

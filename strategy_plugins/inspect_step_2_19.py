@@ -14,6 +14,11 @@ import os
 import pprint
 import re
 import shlex
+import shutil
+import sys
+import textwrap
+import termios
+import tty
 from collections.abc import Mapping
 from unittest.mock import patch
 
@@ -69,7 +74,7 @@ DOCUMENTATION = r'''
 
 HIDDEN_VALUE = '*** HIDDEN ***'
 PATH_UNDEFINED = object()
-VERSION = '2.4.0'
+VERSION = '2.5.0'
 PRIMARY_TESTED_ANSIBLE_VERSION = '2.19.13'
 MINIMUM_ANSIBLE_VERSION = (2, 19)
 MAXIMUM_ANSIBLE_VERSION = (2, 21)
@@ -104,12 +109,17 @@ HELP_TEXT = '''Commands:
   vars | v | var [NAME|PATH|glob=PATTERN|regex=REGEXP|JINJA_EXPRESSION] [host=HOST] [depth=N]
                         show variables; secrets are masked by default
                         glob= and regex= search top-level names
+                        long output pauses: Enter/n/т next, q/й stop, a/ф all (no Enter needed)
   vars! | v! | var! [NAME|PATH|glob=PATTERN|regex=REGEXP|JINJA_EXPRESSION] [host=HOST] [depth=N]
                         same, including secrets
+  varsy | vy [SELECTOR] [host=HOST] [depth=N]
+                        show variables as YAML; append ! to reveal secrets
   set NAME YAML_VALUE [host=HOST]
                         change a variable for all play hosts, or one host
   e | eval JINJA_EXPRESSION [host=HOST]
                         evaluate an expression; Ansible lookups are disabled
+  evaly | ey JINJA_EXPRESSION [host=HOST]
+                        evaluate and display YAML; Ansible lookups are disabled
   eval-lookup JINJA_EXPRESSION [host=HOST]
                         evaluate once with Ansible lookups enabled
   eval-all JINJA_EXPRESSION [diff=true]
@@ -211,18 +221,22 @@ def _normalize_value(value, mask_secrets=False, active_ids=None, max_depth=None,
             return '<recursive reference>'
         active_ids.add(value_id)
         try:
-            return {
-                key: HIDDEN_VALUE
-                if mask_secrets and _key_contains_secret(key)
-                else _normalize_value(
-                    item,
-                    mask_secrets=mask_secrets,
-                    active_ids=active_ids,
-                    max_depth=max_depth,
-                    depth=depth + 1,
-                )
-                for key, item in value.items()
-            }
+            normalized = {}
+            for key in value:
+                if mask_secrets and _key_contains_secret(key):
+                    normalized[key] = HIDDEN_VALUE
+                    continue
+                try:
+                    normalized[key] = _normalize_value(
+                        value[key],
+                        mask_secrets=mask_secrets,
+                        active_ids=active_ids,
+                        max_depth=max_depth,
+                        depth=depth + 1,
+                    )
+                except Exception as exc:
+                    normalized[key] = '<ERROR: %s>' % to_text(exc)
+            return normalized
         finally:
             active_ids.remove(value_id)
 
@@ -1257,7 +1271,7 @@ class StrategyModule(LinearStrategy):
         self.add_tqm_variables(task_vars, play=play)
         return task_vars
 
-    def _display_value(self, value, mask_secrets=False, json_format=False, max_depth=None):
+    def _display_value(self, value, mask_secrets=False, json_format=False, max_depth=None, yaml_format=False, paginate=False):
         """Normalize, optionally mask, and pretty-print a diagnostic value.
 
         RU: Нормализует, при необходимости маскирует и форматирует значение диагностики.
@@ -1268,6 +1282,8 @@ class StrategyModule(LinearStrategy):
             json_format (bool): Prefer indented JSON for dict/list values. /
                 Предпочитать форматированный JSON для dict/list.
             max_depth (int or None): Maximum expanded container depth. / Глубина вывода.
+            yaml_format (bool): Serialize the normalized value as YAML. / Выводить YAML.
+            paginate (bool): Pause between terminal pages. / Паузы между экранами.
 
         Returns / Возвращает:
             None: Errors are reported as warnings instead of propagating. /
@@ -1284,7 +1300,19 @@ class StrategyModule(LinearStrategy):
             self._display.warning('Cannot prepare value for display: %s' % to_text(exc))
             return
         rendered = None
-        if json_format and isinstance(value, (dict, list)):
+        if yaml_format:
+            try:
+                rendered = yaml.dump(
+                    value,
+                    Dumper=AnsibleDumper,
+                    allow_unicode=True,
+                    default_flow_style=False,
+                    sort_keys=False,
+                ).rstrip()
+            except Exception as exc:
+                self._display.warning('Cannot render YAML value: %s' % to_text(exc))
+                return
+        if rendered is None and json_format and isinstance(value, (dict, list)):
             try:
                 rendered = json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True)
             except (TypeError, ValueError):
@@ -1295,7 +1323,66 @@ class StrategyModule(LinearStrategy):
             except Exception as exc:
                 self._display.warning('Cannot pretty-print value: %s' % to_text(exc))
                 rendered = to_text(value, errors='surrogate_then_replace')
-        self._display.display(rendered)
+        if paginate:
+            self._display_paged(rendered)
+        else:
+            self._display.display(rendered)
+
+    def _display_paged(self, rendered):
+        """Show terminal-sized pages, allowing the operator to stop or show all."""
+        if not sys.stdin.isatty() or not sys.stdout.isatty():
+            self._display.display(rendered)
+            return
+        columns, rows = shutil.get_terminal_size(fallback=(80, 24))
+        page_size = max(1, rows - 3)
+        wrapper = textwrap.TextWrapper(
+            width=max(1, columns - 1),
+            replace_whitespace=False,
+            drop_whitespace=False,
+        )
+        lines = []
+        for line in rendered.split('\n'):
+            lines.extend(wrapper.wrap(line) or [''])
+        position = 0
+        while position < len(lines):
+            end = min(position + page_size, len(lines))
+            self._display.display('\n'.join(lines[position:end]))
+            position = end
+            if position == len(lines):
+                return
+            try:
+                choice = self._read_pager_key()
+            except (EOFError, KeyboardInterrupt):
+                return
+            if choice == 'q':
+                return
+            if choice == 'a':
+                self._display.display('\n'.join(lines[position:]))
+                return
+
+    def _read_pager_key(self):
+        """Read a pager action immediately and restore the terminal on every exit."""
+        descriptor = sys.stdin.fileno()
+        previous = termios.tcgetattr(descriptor)
+        self._display.display(
+            '-- More -- [Enter/n/т] next, [q/й] stop, [a/ф] all > ',
+            newline=False,
+        )
+        try:
+            tty.setcbreak(descriptor, termios.TCSANOW)
+            while True:
+                key = sys.stdin.read(1).lower()
+                if key in ('', '\x04'):
+                    raise EOFError()
+                if key in ('n', 'т', '\n', '\r', ' '):
+                    return 'n'
+                if key in ('q', 'й'):
+                    return 'q'
+                if key in ('a', 'ф'):
+                    return 'a'
+        finally:
+            termios.tcsetattr(descriptor, termios.TCSADRAIN, previous)
+            self._display.display('')
 
     def _result_status(self, task_result):
         if task_result.is_unreachable():
@@ -1488,6 +1575,7 @@ class StrategyModule(LinearStrategy):
         reveal_secrets=False,
         max_depth=None,
         explicit_host=False,
+        yaml_format=False,
     ):
         """Display a variable tree, selector match, or nested path with safe defaults.
 
@@ -1501,6 +1589,7 @@ class StrategyModule(LinearStrategy):
             reveal_secrets (bool): Disable heuristic masking. / Отключить masking secrets.
             max_depth (int or None): Maximum expanded depth. / Глубина раскрытия.
             explicit_host (bool): Narrow ``hostvars`` to ``host``. / Ограничить ``hostvars``.
+            yaml_format (bool): Display variables as YAML. / Выводить variables в YAML.
 
         Returns / Возвращает:
             None: Resolution errors are printed in the current prompt. /
@@ -1545,6 +1634,8 @@ class StrategyModule(LinearStrategy):
                     value,
                     mask_secrets=not reveal_secrets,
                     json_format=True,
+                    yaml_format=yaml_format,
+                    paginate=True,
                     max_depth=max_depth,
                 )
                 return
@@ -1613,6 +1704,8 @@ class StrategyModule(LinearStrategy):
             value,
             mask_secrets=not reveal_secrets,
             json_format=json_format,
+            yaml_format=yaml_format,
+            paginate=True,
             max_depth=max_depth,
         )
 
@@ -1931,7 +2024,7 @@ class StrategyModule(LinearStrategy):
             templated_args = task.args
         self._display_value(templated_args, mask_secrets=not reveal_secrets)
 
-    def _show_expression(self, expression, host, task_vars):
+    def _show_expression(self, expression, host, task_vars, yaml_format=False):
         ok, value = self._evaluate_expression(expression, task_vars)
         if not ok:
             self._display.warning(
@@ -1941,10 +2034,10 @@ class StrategyModule(LinearStrategy):
             return
 
         self._display.display('EVAL [%s] =' % host.get_name())
-        if isinstance(value, str):
-            self._display.display(to_text(value, errors='surrogate_then_replace'))
+        if isinstance(value, str) and not yaml_format:
+            self._display_paged(to_text(value, errors='surrogate_then_replace'))
         else:
-            self._display_value(value, json_format=True)
+            self._display_value(value, json_format=True, yaml_format=yaml_format, paginate=True)
 
     def _show_lookup_expression(self, expression, host, task_vars):
         """Explicitly evaluate one expression with Ansible lookup plugins enabled.
@@ -3331,7 +3424,7 @@ class StrategyModule(LinearStrategy):
                     command_vars,
                 )
                 continue
-            if verb in ('e', 'eval'):
+            if verb in ('e', 'eval', 'ey', 'evaly'):
                 try:
                     expression, host_name = self._parse_eval_command(response)
                 except ValueError as exc:
@@ -3350,7 +3443,10 @@ class StrategyModule(LinearStrategy):
                     command_host,
                     task_vars_by_host,
                 )
-                self._show_expression(expression, command_host, command_vars)
+                self._show_expression(
+                    expression, command_host, command_vars,
+                    yaml_format=verb in ('ey', 'evaly'),
+                )
                 continue
             if verb == 'watch':
                 if len(parts) == 2 and parts[1].lower() == 'list':
@@ -3426,7 +3522,8 @@ class StrategyModule(LinearStrategy):
                     'break tag TAG | break list | break delete ID'
                 )
                 continue
-            if verb in ('vars', 'vars!', 'v', 'v!', 'var', 'var!'):
+            if verb in ('vars', 'vars!', 'v', 'v!', 'var', 'var!',
+                        'vy', 'vy!', 'varsy', 'varsy!'):
                 try:
                     variable_selector, host_name, max_depth = self._parse_vars_options(
                         parts[1:]
@@ -3458,6 +3555,7 @@ class StrategyModule(LinearStrategy):
                     reveal_secrets=verb.endswith('!'),
                     max_depth=max_depth,
                     explicit_host=host_name is not None,
+                    yaml_format=verb.rstrip('!') in ('vy', 'varsy'),
                 )
                 continue
             if verb == 'set':
