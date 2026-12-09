@@ -2,7 +2,7 @@
 
 [English](UserGuide.md) | [Русский](UserGuide-ru.md)
 
-This guide describes installation, daily use, variable inspection, runtime variable changes, security considerations, and troubleshooting for `inspect_step` version 2.3.0.
+This guide describes installation, daily use, variable inspection, runtime variable changes, security considerations, and troubleshooting for `inspect_step` version 2.4.0.
 
 ## 1. Purpose
 
@@ -31,6 +31,7 @@ The plugin extends Ansible's `linear` strategy. Inventory processing, variable p
 
 | ansible-core | Standalone file / strategy name |
 | --- | --- |
+| 2.11 (Python 3.7 on the control node) | `inspect_step_2_11.py` / `inspect_step_2_11` |
 | 2.12–2.13 | `inspect_step.py` / `inspect_step` (unchanged) |
 | 2.14–2.18 | `inspect_step_2_14.py` / `inspect_step_2_14` |
 | 2.19–2.20 | `inspect_step_2_19.py` / `inspect_step_2_19` |
@@ -115,7 +116,7 @@ ansible-playbook -i inventory playbook.yml --limit web --step
 At strategy initialization, the following line is printed once per `ansible-playbook` process:
 
 ```text
-inspect_step version 2.3.0
+inspect_step version 2.4.0
 Ansible compatibility: ansible-core 2.13.13 is the primary tested version (technical range 2.12-2.13).
 ```
 

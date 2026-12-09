@@ -11,6 +11,58 @@ def replace_method(text, name, body):
     return text[:start] + body.rstrip() + '\n' + text[end:]
 
 
+legacy = source.replace('2.12-2.13', '2.11').replace('2.13.13', '2.11.12')
+legacy = legacy.replace('name: inspect_step\n', 'name: inspect_step_2_11\n')
+legacy = legacy.replace(
+    'Technical compatibility is ansible-core 2.11.',
+    'Technical compatibility is ansible-core 2.11 on a Python 3.7 controller.',
+)
+legacy = legacy.replace('MINIMUM_ANSIBLE_VERSION = (2, 12)', 'MINIMUM_ANSIBLE_VERSION = (2, 11)')
+legacy = legacy.replace('MAXIMUM_ANSIBLE_VERSION = (2, 14)', 'MAXIMUM_ANSIBLE_VERSION = (2, 12)')
+legacy = replace_method(legacy, '_check_ansible_version', '''    def _check_ansible_version(self):
+        """Check the supported ansible-core API range."""
+        version = _ansible_major_minor(ANSIBLE_VERSION)
+        if version is None or not MINIMUM_ANSIBLE_VERSION <= version < MAXIMUM_ANSIBLE_VERSION:
+            raise AnsibleError(
+                'inspect_step_2_11 requires ansible-core 2.11; detected %s.' % ANSIBLE_VERSION
+            )
+        self._display.display(
+            'Ansible compatibility: ansible-core %s (2.11, tested with %s).'
+            % (ANSIBLE_VERSION, PRIMARY_TESTED_ANSIBLE_VERSION)
+        )
+''')
+legacy = legacy.replace(
+    'AnsibleError: ansible-core 2.14 or newer uses incompatible internal APIs. /\n'
+    '                ansible-core 2.14+ использует несовместимые внутренние API.',
+    'AnsibleError: Installed ansible-core is outside the supported range.',
+)
+legacy = legacy.replace('play = task.play', "play = getattr(task._parent, '_play', None)")
+legacy = legacy.replace('iterator.set_state_for_host(host_name, saved_state.copy())',
+                        'iterator._host_states[host_name] = saved_state.copy()')
+legacy = legacy.replace('task.resolved_action or task.action,', 'task.action,')
+legacy = legacy.replace("action_groups=getattr(task.play, '_action_groups', {}),",
+                        'redirected_names=task._ansible_internal_redirect_list,')
+# Python 3.7 already sorts pprint dictionaries by default.
+legacy = legacy.replace(", sort_dicts=True", "")
+# 2.11 ends host iteration without exposing the later iterator.end_play flag.
+legacy = legacy.replace(
+    '        if not self._inspect_enabled and not self._inspect_show_tag_skips:',
+    '        self._inspect_end_play = False\n'
+    '        if not self._inspect_enabled and not self._inspect_show_tag_skips:',
+)
+legacy = legacy.replace('if iterator.end_play or', 'if self._inspect_end_play or')
+legacy = legacy.replace('return super(StrategyModule, self)._execute_meta(',
+                        'results = super(StrategyModule, self)._execute_meta(')
+legacy = legacy.replace(
+    '        finally:\n            self._inspect_run_all_flushing_handlers = False',
+    "            if task.args.get('_raw_params') == 'end_play':\n"
+    '                self._inspect_end_play = any(not result.is_skipped() for result in results)\n'
+    '            return results\n'
+    '        finally:\n            self._inspect_run_all_flushing_handlers = False',
+)
+(ROOT / 'strategy_plugins/inspect_step_2_11.py').write_text(legacy, encoding='utf-8')
+
+
 source = source.replace('from ansible.module_utils._text import', 'from ansible.module_utils.common.text.converters import')
 modern = source.replace('2.12-2.13', '2.14-2.18').replace('2.13.13', '2.18.19')
 modern = modern.replace('MINIMUM_ANSIBLE_VERSION = (2, 12)', 'MINIMUM_ANSIBLE_VERSION = (2, 14)').replace('MAXIMUM_ANSIBLE_VERSION = (2, 14)', 'MAXIMUM_ANSIBLE_VERSION = (2, 19)')

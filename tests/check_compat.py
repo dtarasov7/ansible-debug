@@ -64,6 +64,7 @@ assert child.exitstatus == 0, child.exitstatus
 output = (root / ('tests/' + variant + '.log')).read_text()
 assert 'failed=0' in output
 assert 'Traceback' not in output
+assert 'Cannot pretty-print value' not in output
 assert '<label error:' not in output
 assert 'PREVIEW [first]: ERROR' not in output
 print(variant + ': interactive integration PASS')

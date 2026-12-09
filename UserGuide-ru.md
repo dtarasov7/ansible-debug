@@ -2,7 +2,7 @@
 
 [English](UserGuide.md) | [Русский](UserGuide-ru.md)
 
-В этом руководстве описаны установка, повседневное использование, просмотр переменных, изменение значений во время выполнения, безопасность и диагностика проблем для `inspect_step` версии 2.3.0.
+В этом руководстве описаны установка, повседневное использование, просмотр переменных, изменение значений во время выполнения, безопасность и диагностика проблем для `inspect_step` версии 2.4.0.
 
 ## 1. Назначение
 
@@ -31,6 +31,7 @@
 
 | ansible-core | Самостоятельный файл / имя стратегии |
 | --- | --- |
+| 2.11 (Python 3.7 на управляющем узле) | `inspect_step_2_11.py` / `inspect_step_2_11` |
 | 2.12–2.13 | `inspect_step.py` / `inspect_step` (без изменений) |
 | 2.14–2.18 | `inspect_step_2_14.py` / `inspect_step_2_14` |
 | 2.19–2.20 | `inspect_step_2_19.py` / `inspect_step_2_19` |
@@ -115,7 +116,7 @@ ansible-playbook -i inventory playbook.yml --limit web --step
 При инициализации стратегии один раз на процесс `ansible-playbook` выводится строка:
 
 ```text
-inspect_step version 2.3.0
+inspect_step version 2.4.0
 Ansible compatibility: ansible-core 2.13.13 is the primary tested version (technical range 2.12-2.13).
 ```
 

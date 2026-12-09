@@ -4,12 +4,13 @@
 
 `inspect_step` — интерактивный strategy plugin для отладки Ansible playbook и ролей до выполнения каждой task. Он расширяет штатную стратегию `linear`.
 
-Текущая версия: **2.3.0**.
+Текущая версия: **2.4.0**.
 
 Выберите реализацию для установленной версии **ansible-core**:
 
 | ansible-core | Самостоятельный файл / имя стратегии |
 | --- | --- |
+| 2.11 (Python 3.7 на управляющем узле) | `inspect_step_2_11.py` / `inspect_step_2_11` |
 | 2.12–2.13 | `inspect_step.py` / `inspect_step` (без изменений) |
 | 2.14–2.18 | `inspect_step_2_14.py` / `inspect_step_2_14` |
 | 2.19–2.20 | `inspect_step_2_19.py` / `inspect_step_2_19` |
@@ -40,7 +41,7 @@
 
 ## Требования
 
-- `ansible-core >= 2.12.0, < 2.22`;
+- `ansible-core >= 2.11.0, < 2.22`;
 - версия Python, поддерживаемая установленным выпуском Ansible;
 - интерактивный стандартный ввод для редактирования командной строки.
 
@@ -50,7 +51,9 @@
 
 Скопируйте соответствующий самостоятельный файл из `strategy_plugins/` в Ansible-проект и настройте путь к plugin:
 
-Для современных версий скопируйте **один соответствующий файл** из таблицы в `strategy_plugins/` и укажите его имя без `.py` в `strategy`. Например, для 2.19–2.20: `strategy: inspect_step_2_19`. Файл самодостаточен; соседние реализации не требуются. Пример ниже с `inspect_step` относится к 2.12–2.13.
+Имя стратегии совпадает с именем файла без `.py`. Для ansible-core 2.11 укажите `strategy: inspect_step_2_11`. При запуске под Python 3.7 сам ansible-core 2.11 выводит предупреждение о требовании Python 3.8 начиная с 2.12. [Руководство по переходу на ansible-core 2.11](https://docs.ansible.com/projects/ansible-core/2.13/porting_guides/porting_guide_core_2.11.html)
+
+Пример ниже с `inspect_step` относится к 2.12–2.13.
 
 ```ini
 [defaults]
@@ -75,7 +78,7 @@ strategy_plugins = ./strategy_plugins
 ansible-playbook -i inventory playbook.yml --limit web01 --step
 ```
 
-При запуске плагин выводит `inspect_step version 2.3.0` и статус совместимости с Ansible. Перед каждой исполняемой task он показывает её определение и открывает prompt `inspect-step>`.
+При запуске плагин выводит `inspect_step version 2.4.0` и статус совместимости с Ansible. Перед каждой исполняемой task он показывает её определение и открывает prompt `inspect-step>`.
 
 При пропуске task или элемента loop inspector сразу печатает бирюзовую строку `skipping: [HOST]` с именем task и доступной причиной (`skip_reason`, `false_condition`, `msg`). Для старых версий Ansible вместо отсутствующего `false_condition` показывается список `when`. Вывод работает без `-v`, в том числе при `display_skipped_hosts=false`; результаты с `no_log` остаются скрытыми.
 

@@ -5,10 +5,12 @@ import sys
 from unittest.mock import Mock, patch
 
 from ansible.parsing.dataloader import DataLoader
-from ansible.plugins.loader import init_plugin_loader, lookup_loader
+from ansible.plugins import loader as plugin_loader
+from ansible.plugins.loader import lookup_loader
 from ansible.release import __version__
 
-init_plugin_loader()
+if hasattr(plugin_loader, 'init_plugin_loader'):
+    plugin_loader.init_plugin_loader()
 root = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('inspector', root / ('strategy_plugins/' + sys.argv[1] + '.py'))
 module = importlib.util.module_from_spec(spec)
@@ -17,7 +19,11 @@ strategy = module.StrategyModule.__new__(module.StrategyModule)
 strategy._loader = DataLoader()
 strategy._display = Mock()
 strategy._check_ansible_version()
-for version in ('2.13.13', '2.22.0', 'unknown'):
+unsupported_versions = (
+    ('2.10.17', '2.12.0', 'unknown') if sys.argv[1] == 'inspect_step_2_11'
+    else ('2.13.13', '2.22.0', 'unknown')
+)
+for version in unsupported_versions:
     with patch.object(module, 'ANSIBLE_VERSION', version):
         try:
             strategy._check_ansible_version()

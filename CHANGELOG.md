@@ -3,6 +3,12 @@
 All notable changes to this project are documented in this file.
 
 
+## [2.4.0] - 2026-12-09
+
+### Added
+
+- Standalone `inspect_step_2_11` strategy for ansible-core 2.11 and Python 3.7 on the control node.
+
 ## [2.3.0] - 2026-10-16
 
 ### Changed

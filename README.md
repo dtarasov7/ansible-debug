@@ -4,12 +4,13 @@
 
 `inspect_step` is an interactive strategy plugin for debugging Ansible playbooks and roles before each task is executed. It extends Ansible's `linear` strategy.
 
-Current version: **2.3.0**.
+Current version: **2.4.0**.
 
 Choose the implementation for your installed **ansible-core** version:
 
 | ansible-core | Standalone file / strategy name |
 | --- | --- |
+| 2.11 (Python 3.7 on the control node) | `inspect_step_2_11.py` / `inspect_step_2_11` |
 | 2.12–2.13 | `inspect_step.py` / `inspect_step` (unchanged) |
 | 2.14–2.18 | `inspect_step_2_14.py` / `inspect_step_2_14` |
 | 2.19–2.20 | `inspect_step_2_19.py` / `inspect_step_2_19` |
@@ -40,7 +41,7 @@ Choose the implementation for your installed **ansible-core** version:
 
 ## Requirements
 
-- `ansible-core >= 2.12.0, < 2.22`;
+- `ansible-core >= 2.11.0, < 2.22`;
 - a Python version supported by the installed Ansible release;
 - interactive standard input for command-line editing.
 
@@ -50,7 +51,9 @@ Each new variant strictly checks its own version range at startup. The original 
 
 Copy the matching standalone file from `strategy_plugins/` into your Ansible project and configure the plugin path:
 
-For newer versions, copy **one matching file** from the table into `strategy_plugins/` and use its filename without `.py` as the strategy. For example, on 2.19–2.20 use `strategy: inspect_step_2_19`. Each file is standalone; sibling implementations are unnecessary. The `inspect_step` example below applies to 2.12–2.13.
+Use the filename without `.py` as the strategy name. For ansible-core 2.11, set `strategy: inspect_step_2_11`. On Python 3.7, ansible-core 2.11 itself warns that 2.12 requires Python 3.8. [Ansible-core 2.11 porting guide](https://docs.ansible.com/projects/ansible-core/2.13/porting_guides/porting_guide_core_2.11.html)
+
+The `inspect_step` example below applies to 2.12–2.13.
 
 ```ini
 [defaults]
@@ -75,7 +78,7 @@ Run the playbook with `--step`:
 ansible-playbook -i inventory playbook.yml --limit web01 --step
 ```
 
-At startup, the plugin prints `inspect_step version 2.3.0` and the Ansible compatibility status. Before each executable task it displays the task definition and opens the `inspect-step>` prompt.
+At startup, the plugin prints `inspect_step version 2.4.0` and the Ansible compatibility status. Before each executable task it displays the task definition and opens the `inspect-step>` prompt.
 
 When a task or loop item is skipped, the inspector immediately prints a cyan `skipping: [HOST]` line with the task name and available reason (`skip_reason`, `false_condition`, `msg`). Older Ansible versions show the task's `when` list when `false_condition` is unavailable. This works without `-v`, including with `display_skipped_hosts=false`; `no_log` results remain censored.
 
