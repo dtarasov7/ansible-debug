@@ -4,7 +4,7 @@
 
 `inspect_step` is an interactive strategy plugin for debugging Ansible playbooks and roles before each task is executed. It extends Ansible's `linear` strategy.
 
-Current version: **2.7.0**.
+Current version: **2.8.0**.
 
 Choose the implementation for your installed **ansible-core** version:
 
@@ -78,7 +78,7 @@ Run the playbook with `--step`:
 ansible-playbook -i inventory playbook.yml --limit web01 --step
 ```
 
-At startup, the plugin prints `inspect_step version 2.7.0` and the Ansible compatibility status. Before each executable task it displays the task definition and opens the `inspect-step>` prompt.
+At startup, the plugin prints `inspect_step version 2.8.0` and the Ansible compatibility status. Before each executable task it displays the task definition and opens the `inspect-step>` prompt.
 
 When a task or loop item is skipped, the inspector immediately prints a cyan `skipping: [HOST]` line with the task name and available reason (`skip_reason`, `false_condition`, `msg`). Older Ansible versions show the task's `when` list when `false_condition` is unavailable. This works without `-v`, including with `display_skipped_hosts=false`; `no_log` results remain censored.
 
@@ -254,3 +254,7 @@ Definitions are persisted. Watch values are evaluated again and `break changed` 
 
 Files use mode `0600` and contain expressions in plain text. Writes are atomic. Concurrent changes to the file disable autosave with a warning. Explicit `state save` replaces the saved set.
 
+
+The `result` and `result!` commands support paging with the same `n`/`q`/`a` keys as variable display.
+
+Newly entered `g`, `c`, `r`, `r!`, `ra`, `s`, `w`, and bare `v`/`vars` commands are excluded from in-memory, readline and file history. `v` and `vars` with arguments are recorded.

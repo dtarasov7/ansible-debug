@@ -81,7 +81,7 @@ DOCUMENTATION = r'''
 
 HIDDEN_VALUE = '*** HIDDEN ***'
 PATH_UNDEFINED = object()
-VERSION = '2.7.0'
+VERSION = '2.8.0'
 PRIMARY_TESTED_ANSIBLE_VERSION = '2.21.4'
 MINIMUM_ANSIBLE_VERSION = (2, 21)
 MAXIMUM_ANSIBLE_VERSION = (2, 22)
@@ -1240,7 +1240,8 @@ class StrategyModule(LinearStrategy):
                     self._command_error('Invalid history reference: %s' % to_text(exc))
                     continue
                 self._display.display(command)
-            history.add(command)
+            if command.lower() not in ('g', 'c', 'r', 'r!', 'ra', 's', 'w', 'v', 'vars'):
+                history.add(command)
             parts = command.split(None, 1)
             if parts[0].lower() != 'history':
                 return command
@@ -1688,6 +1689,7 @@ class StrategyModule(LinearStrategy):
                 mask_secrets=not reveal_secrets,
                 json_format=True,
                 max_depth=max_depth,
+                paginate=True,
             )
 
     def _variable_names_matching(self, pattern, task_vars, use_regex=False):

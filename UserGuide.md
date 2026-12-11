@@ -2,7 +2,7 @@
 
 [English](UserGuide.md) | [Русский](UserGuide-ru.md)
 
-This guide describes installation, daily use, variable inspection, runtime variable changes, security considerations, and troubleshooting for `inspect_step` version 2.7.0.
+This guide describes installation, daily use, variable inspection, runtime variable changes, security considerations, and troubleshooting for `inspect_step` version 2.8.0.
 
 ## 1. Purpose
 
@@ -116,7 +116,7 @@ ansible-playbook -i inventory playbook.yml --limit web --step
 At strategy initialization, the following line is printed once per `ansible-playbook` process:
 
 ```text
-inspect_step version 2.7.0
+inspect_step version 2.8.0
 Ansible compatibility: ansible-core 2.13.13 is the primary tested version (technical range 2.12-2.13).
 ```
 
@@ -1525,3 +1525,7 @@ Definitions are persisted. Watch values are evaluated again and `break changed` 
 
 Files use mode `0600` and contain expressions in plain text. Writes are atomic. Concurrent changes to the file disable autosave with a warning. Explicit `state save` replaces the saved set.
 
+
+The `result` and `result!` commands support paging with the same `n`/`q`/`a` keys as variable display.
+
+Newly entered `g`, `c`, `r`, `r!`, `ra`, `s`, `w`, and bare `v`/`vars` commands are excluded from in-memory, readline and file history. `v` and `vars` with arguments are recorded.

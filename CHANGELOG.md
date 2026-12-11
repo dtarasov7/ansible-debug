@@ -3,6 +3,10 @@
 All notable changes to this project are documented in this file.
 
 
+## [2.8.0] - 2026-12-11
+
+- Added paging to `result` and `result!`. Excluded `g`, `c`, `r`, `r!`, `ra`, `s`, `w`, and bare `v`/`vars` from command history.
+
 ## [2.7.0] - 2026-12-10
 
 - Added saved breakpoints and watches with a startup restore prompt, clean sessions and state/clear commands.
