@@ -4,7 +4,7 @@
 
 `inspect_step` is an interactive strategy plugin for debugging Ansible playbooks and roles before each task is executed. It extends Ansible's `linear` strategy.
 
-Current version: **2.5.0**.
+Current version: **2.7.0**.
 
 Choose the implementation for your installed **ansible-core** version:
 
@@ -37,7 +37,7 @@ Choose the implementation for your installed **ansible-core** version:
 - temporarily change a variable for all play hosts or one selected host;
 - explicitly ignore an unhandled task failure and continue the playbook;
 - mask common secret keys in safe inspection commands;
-- command history and line editing through Python `readline` when available.
+- persistent command history, filtering and `!NUMBER` replay, with arrow-key navigation through Python `readline` when available.
 
 ## Requirements
 
@@ -78,7 +78,7 @@ Run the playbook with `--step`:
 ansible-playbook -i inventory playbook.yml --limit web01 --step
 ```
 
-At startup, the plugin prints `inspect_step version 2.5.0` and the Ansible compatibility status. Before each executable task it displays the task definition and opens the `inspect-step>` prompt.
+At startup, the plugin prints `inspect_step version 2.7.0` and the Ansible compatibility status. Before each executable task it displays the task definition and opens the `inspect-step>` prompt.
 
 When a task or loop item is skipped, the inspector immediately prints a cyan `skipping: [HOST]` line with the task name and available reason (`skip_reason`, `false_condition`, `msg`). Older Ansible versions show the task's `when` list when `false_condition` is unavailable. This works without `-v`, including with `display_skipped_hosts=false`; `no_log` results remain censored.
 
@@ -100,6 +100,8 @@ s | skip                        skip the current task
 c | continue                    run and disable normal task stops
 g | go                          run until a configured breakpoint
 w                               display the current task again
+history [TEXT|regex=PATTERN]    show numbered history with an optional filter
+!NUMBER                       replay a command by number
 hosts                           list play hosts after --limit
 vars|v|var [SELECTOR] [host=HOST] [depth=N]
                                 inspect variables with masked secrets
@@ -120,6 +122,8 @@ watch add JINJA [host=HOST]     add an expression watch
 tasks [tree] [FILTERS]          browse tasks and include hierarchy
 break pick TASK_ID              add an exact breakpoint from the task browser
 break task REGEX                add a task-name breakpoint
+break when CONDITION [host=HOST]  stop go when a condition is true
+break changed EXPR [host=HOST]    stop go when an expression changes
 a | args                        display templated task arguments
 raw                             display original task arguments
 template [HOST]                 preview a rendered template
@@ -180,12 +184,73 @@ The prompts and commands remain available. `r`, `r!`, `c`, and `g` queue tasks w
 - [Русская история изменений](CHANGELOG-ru.md)
 - [Runnable two-host example](example/)
 
+
+### Expression breakpoints
+
+```text
+break when my_var is defined
+break when my_var is defined and my_var == 'ready'
+break when retries | int > 3 host=web01
+break changed my_var
+break changed app_config.workers
+break changed servers | length
+break changed my_var is defined
+break list
+go
+```
+
+`break when` stops `go` when its condition is true. Use a bare Jinja expression, following Ansible `when` syntax without `{{ }}`. Comparisons, filters, `and`, `or`, `not` and nested values are supported. A condition that remains true can stop the next `go` again before the following task.
+
+`break changed` compares an expression's result with its previous successful observation independently for each host. Adding the breakpoint seeds snapshots for the current task's active hosts. A host encountered later receives its baseline on its first observation. Nested mappings and sequences are stored as detached snapshots. Each change updates the snapshot so subsequent `go` commands wait for another change.
+
+Transitions between undefined and defined values, including `null`, count as changes. `break changed my_var is defined` observes both directions of the existence transition. `break when my_var is defined` checks current existence.
+
+Checks run before each task visited by `go`. Without `host=`, all active hosts for that task are checked. With `host=HOST`, the selected host is checked when active for the task. Matches are combined with other breakpoints using OR. Each hit reports its ID, host and reason.
+
+Changes made by `set_fact` or `register` are detected before the next checked task, using that task's task/role variable context. Intermediate changes within a running task or loop are outside these observations. `continue` and `run-all` retain their stop-suppression behavior.
+
+Lookups are disabled, including nested access through `hostvars`. Evaluation errors are reported as `BREAKPOINT #ID [HOST] ERROR` and stop `go` for inspection before task execution. An error preserves the last successful snapshot. Manage these breakpoints with `break list` and `break delete ID`.
+
+
+## Command history
+
+History is loaded from `~/.ansible/debug-history`, extended in memory and saved on exit. Override the path with `ANSIBLE_INSPECT_HISTORY_FILE`. By default, the most recent **500 commands** are loaded and saved. Set `ANSIBLE_INSPECT_HISTORY_LIMIT` to a positive integer to change the limit, for example `ANSIBLE_INSPECT_HISTORY_LIMIT=1000`.
+
+```text
+history
+history vars
+history regex=^(vars|vy|eval)
+!42
+```
+
+Filtering preserves the original numbers. `!42` immediately executes command 42. Both `inspect-step>` and `inspect-failure>` share the history. The file has mode `0600` and stores full commands, including `set` arguments. See section 14 of the user guide for details.
+
 ## Security notice
 
-Secret masking is heuristic. `r!`, `run!`, `eval`, `eval-lookup`, `eval-all`, watches, `raw`, `vars!`, `v!`, `var!`, `loop!`, `result!`, `args!`, and template preview commands can expose sensitive data, and values entered with `set` remain in the current process's readline history. `vars`, `v`, and `var` mask secrets by default. Ansible lookup plugins are disabled for `vars`/`v`/`var` expressions, `eval`, `eval-all`, `loop eval`, and watches. `eval-lookup` deliberately enables them for one selected host and prints a warning before every evaluation; a lookup runs on the controller and may read files, invoke commands, access external systems, or cause side effects. Evaluating `when`, templating task arguments, or previewing a loop, selected loop item, or template follows normal Ansible templating and can also execute lookups present in the task. Ignoring a task failure changes its recap status but does not undo remote-side changes made before the failure. Review the security section of the user guide before using the inspector with production systems or secrets.
+Secret masking is heuristic. `r!`, `run!`, `eval`, `eval-lookup`, `eval-all`, watches, `raw`, `vars!`, `v!`, `var!`, `loop!`, `result!`, `args!`, and template preview commands can expose sensitive data, and values entered with `set` remain in persistent command history. `vars`, `v`, and `var` mask secrets by default. Ansible lookup plugins are disabled for `vars`/`v`/`var` expressions, `eval`, `eval-all`, `loop eval`, and watches. `eval-lookup` deliberately enables them for one selected host and prints a warning before every evaluation; a lookup runs on the controller and may read files, invoke commands, access external systems, or cause side effects. Evaluating `when`, templating task arguments, or previewing a loop, selected loop item, or template follows normal Ansible templating and can also execute lookups present in the task. Ignoring a task failure changes its recap status but does not undo remote-side changes made before the failure. Review the security section of the user guide before using the inspector with production systems or secrets.
 
 ## License
 
 [MIT](LICENSE)
 
 [Compatibility checks and test instructions](tests/README.md).
+
+### Saved breakpoints and watches
+
+Rules are saved automatically under `~/.ansible/inspect-step/state/`. Profiles use the playbook directory, input playbooks and inventory sources. Set `ANSIBLE_INSPECT_STATE_DIR` to change the storage directory.
+
+On the next `--step` run, the first prompt shows the file, timestamp and rule counts. Enter `r` to restore, `l` to inspect the saved definitions, or Enter to start a clean session. Startup choices support uppercase and the Russian keyboard layout: `r`/`R`/`к`/`К` restores rules, `l`/`L`/`д`/`Д` lists them. Restored rules are listed. Rule changes are saved automatically in both restored and clean sessions. Starting a clean session preserves the previous file until the first rule change. Adding, deleting or clearing rules replaces the saved set with the current session rules.
+
+- `state list` shows the file, autosave status and current rules.
+- `state save` saves the current rules and enables autosave.
+- `break clear` clears current breakpoints.
+- `watch clear` clears current watches.
+- `state clear` clears both lists, including the saved rules when autosave is enabled.
+- `state forget` removes the profile file and disables autosave. Current rules remain active.
+
+`ANSIBLE_INSPECT_STATE_MODE` accepts `ask` (default), `restore` or `clean`. The latter choices skip the question.
+
+Definitions are persisted. Watch values are evaluated again and `break changed` gets a fresh baseline on restoration. `break pick` uses source path with line number, task name and action. Source edits may require selecting the task again. Restored task selections are listed as pending source matches. Breakpoints are checked during `go`.
+
+Files use mode `0600` and contain expressions in plain text. Writes are atomic. Concurrent changes to the file disable autosave with a warning. Explicit `state save` replaces the saved set.
+

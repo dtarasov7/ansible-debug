@@ -2,7 +2,7 @@
 
 [English](UserGuide.md) | [Русский](UserGuide-ru.md)
 
-This guide describes installation, daily use, variable inspection, runtime variable changes, security considerations, and troubleshooting for `inspect_step` version 2.5.0.
+This guide describes installation, daily use, variable inspection, runtime variable changes, security considerations, and troubleshooting for `inspect_step` version 2.7.0.
 
 ## 1. Purpose
 
@@ -39,7 +39,7 @@ The plugin extends Ansible's `linear` strategy. Inventory processing, variable p
 
 Files are in `strategy_plugins/` and are standalone. Copy the matching file and select the strategy from the table. For newer versions, replace `strategy: inspect_step` in the examples below with the matching name. New variants reject versions outside their range; the original file is unchanged. See [tests/README.md](tests/README.md) for tested versions and commands.
 
-Python must be compatible with the installed Ansible release. Python's standard `readline` module is optional; it is required only for interactive history and cursor-based line editing.
+Python must be compatible with the installed Ansible release. Python's standard `readline` module is optional; it enables arrow-key history navigation and cursor-based line editing.
 
 ## 3. Execution model
 
@@ -116,7 +116,7 @@ ansible-playbook -i inventory playbook.yml --limit web --step
 At strategy initialization, the following line is printed once per `ansible-playbook` process:
 
 ```text
-inspect_step version 2.5.0
+inspect_step version 2.7.0
 Ansible compatibility: ansible-core 2.13.13 is the primary tested version (technical range 2.12-2.13).
 ```
 
@@ -159,6 +159,8 @@ Implicit tasks such as `Gathering Facts` may not have original parsed task data.
 | `g`, `go` | Execute tasks until a configured breakpoint matches | Not applicable |
 | `w` | Display the current task source again | Enabled |
 | `hosts` | List play hosts after inventory and `--limit` | Not applicable |
+| `history [TEXT\|regex=PATTERN]` | Show history with original numbers and an optional filter | Unmasked |
+| `!NUMBER` | Execute a command from history by its number | Depends on the command |
 | `vars`, `v`, `var` + `[NAME\|PATH\|glob=PATTERN\|regex=REGEXP\|JINJA_EXPRESSION] [host=HOST] [depth=N]` | Display variables and evaluate expressions | Heuristic; computed scalars can reveal secrets |
 | `vars!`, `v!`, `var!` + `[NAME\|PATH\|glob=PATTERN\|regex=REGEXP\|JINJA_EXPRESSION] [host=HOST] [depth=N]` | Same command without masking | Disabled intentionally |
 | `set NAME YAML_VALUE [host=HOST]` | Change a top-level variable in memory | Value is not echoed |
@@ -182,6 +184,8 @@ Implicit tasks such as `Gathering Facts` may not have original parsed task data.
 | `break pick TASK_ID` | Add an exact breakpoint for a task-browser entry | Not applicable |
 | `break task REGEX` | Stop `go` when a task name matches the regular expression | Not applicable |
 | `break role NAME`, `break tag TAG` | Stop `go` on an exact role name or tag | Not applicable |
+| `break when CONDITION [host=HOST]` | Stop `go` when a Jinja condition is true | Lookups disabled |
+| `break changed EXPR [host=HOST]` | Stop `go` when an expression changes for a host | Lookups disabled |
 | `break list`, `break delete ID` | List or delete breakpoints | Not applicable |
 | `a`, `args` | Display templated task arguments | Enabled |
 | `args!` | Display templated task arguments | Disabled intentionally |
@@ -1043,7 +1047,22 @@ When Python `readline` is available and standard input is an interactive termina
 - Backspace/Delete edit the current command;
 - a recalled command can be modified and executed again.
 
-History exists only in the current `ansible-playbook` process and is not saved between runs. With redirected input or a pipeline, commands can still be read, but terminal line editing is unavailable. If arrow keys print sequences such as `^[[A`, the terminal is not using readline for that prompt or the module is unavailable.
+Interactive inspector sessions load command history from `~/.ansible/debug-history`. New commands accumulate in memory and are saved when the process exits, including normal Ctrl+C termination. Set `ANSIBLE_INSPECT_HISTORY_FILE` to use another file. By default, the most recent **500 commands** are loaded and saved. Set `ANSIBLE_INSPECT_HISTORY_LIMIT` to a positive integer to change the limit, for example `ANSIBLE_INSPECT_HISTORY_LIMIT=1000`.
+
+```text
+history
+history vars
+history regex=^(vars|vy|eval)
+!42
+```
+
+`history` lists numbered commands, `history TEXT` searches for a literal substring, and `history regex=PATTERN` filters using a regular expression. Matching is case-sensitive. Filtering preserves command numbers and long listings are paginated. The current `history` command is also recorded.
+
+`!42` immediately executes command 42 and displays its text. The expanded command is appended as a new entry. Empty input and invalid `!NUMBER` references are excluded. Both `inspect-step>` and `inspect-failure>` support these commands, while the permitted actions depend on the current prompt. Listing and numbered replay also work without `readline`.
+
+The UTF-8 file has mode `0600`. Commands are stored in full without masking, including secrets passed to `set`. Read or save failures produce warnings while in-memory history remains available. Saves merge the session commands with the current file under a lock, retain the most recent N entries, and replace the history atomically. For the default path, an adjacent `debug-history.lock` file provides the lock. Numbers belong to the current process's history, and other sessions' entries become visible on the next load. In-memory history keeps growing without shifting numbers when the file limit is exceeded. On the next launch, the retained N commands are numbered again. Invalid limits produce a warning and fall back to 500. Forced termination with SIGKILL cannot save pending entries.
+
+Redirected input is still read and saved, but terminal line editing is unavailable. If arrow keys print sequences such as `^[[A`, the prompt is not using readline or the module is unavailable.
 
 ## 15. Recommended debugging workflow
 
@@ -1094,7 +1113,7 @@ Commands that can expose values without masking:
 - `template` and `template-save`;
 - `loop eval` and `loop template`.
 
-`set` does not echo its value in the response, but the original command remains visible on the terminal and in readline history for the current process. Avoid entering production secrets when terminal output or session recording is not trusted.
+`set` does not echo its value in the response, but the original command remains visible on the terminal and in persistent command history. Avoid entering production secrets when terminal output or session recording is not trusted.
 
 Ansible `no_log` does not turn the inspector into a complete secret filter. `r!` deliberately disables task-level `no_log` for one selected task and can expose its result through every enabled callback. Module-level argument sanitization and controller-wide `DEFAULT_NO_LOG` are independent and may still hide output. Review task previews and diagnostic commands carefully.
 
@@ -1429,6 +1448,33 @@ Pattern comparison:
 
 Therefore, `break task *application*` is invalid, `break task .*application.*` is valid but redundant, and the recommended form is `break task application`.
 
+
+### Expression breakpoints
+
+```text
+break when my_var is defined
+break when my_var is defined and my_var == 'ready'
+break when retries | int > 3 host=web01
+break changed my_var
+break changed app_config.workers
+break changed servers | length
+break changed my_var is defined
+break list
+go
+```
+
+`break when` stops `go` when its condition is true. Use a bare Jinja expression, following Ansible `when` syntax without `{{ }}`. Comparisons, filters, `and`, `or`, `not` and nested values are supported. A condition that remains true can stop the next `go` again before the following task.
+
+`break changed` compares an expression's result with its previous successful observation independently for each host. Adding the breakpoint seeds snapshots for the current task's active hosts. A host encountered later receives its baseline on its first observation. Nested mappings and sequences are stored as detached snapshots. Each change updates the snapshot so subsequent `go` commands wait for another change.
+
+Transitions between undefined and defined values, including `null`, count as changes. `break changed my_var is defined` observes both directions of the existence transition. `break when my_var is defined` checks current existence.
+
+Checks run before each task visited by `go`. Without `host=`, all active hosts for that task are checked. With `host=HOST`, the selected host is checked when active for the task. Matches are combined with other breakpoints using OR. Each hit reports its ID, host and reason.
+
+Changes made by `set_fact` or `register` are detected before the next checked task, using that task's task/role variable context. Intermediate changes within a running task or loop are outside these observations. `continue` and `run-all` retain their stop-suppression behavior.
+
+Lookups are disabled, including nested access through `hostvars`. Evaluation errors are reported as `BREAKPOINT #ID [HOST] ERROR` and stop `go` for inspection before task execution. An error preserves the last successful snapshot. Manage these breakpoints with `break list` and `break delete ID`.
+
 ### Task arguments and templates
 
 ```text
@@ -1459,3 +1505,23 @@ help
 ```
 
 The project changelog is available in [CHANGELOG.md](CHANGELOG.md).
+
+### Saved breakpoints and watches
+
+Rules are saved automatically under `~/.ansible/inspect-step/state/`. Profiles use the playbook directory, input playbooks and inventory sources. Set `ANSIBLE_INSPECT_STATE_DIR` to change the storage directory.
+
+On the next `--step` run, the first prompt shows the file, timestamp and rule counts. Enter `r` to restore, `l` to inspect the saved definitions, or Enter to start a clean session. Startup choices support uppercase and the Russian keyboard layout: `r`/`R`/`к`/`К` restores rules, `l`/`L`/`д`/`Д` lists them. Restored rules are listed. Rule changes are saved automatically in both restored and clean sessions. Starting a clean session preserves the previous file until the first rule change. Adding, deleting or clearing rules replaces the saved set with the current session rules.
+
+- `state list` shows the file, autosave status and current rules.
+- `state save` saves the current rules and enables autosave.
+- `break clear` clears current breakpoints.
+- `watch clear` clears current watches.
+- `state clear` clears both lists, including the saved rules when autosave is enabled.
+- `state forget` removes the profile file and disables autosave. Current rules remain active.
+
+`ANSIBLE_INSPECT_STATE_MODE` accepts `ask` (default), `restore` or `clean`. The latter choices skip the question.
+
+Definitions are persisted. Watch values are evaluated again and `break changed` gets a fresh baseline on restoration. `break pick` uses source path with line number, task name and action. Source edits may require selecting the task again. Restored task selections are listed as pending source matches. Breakpoints are checked during `go`.
+
+Files use mode `0600` and contain expressions in plain text. Writes are atomic. Concurrent changes to the file disable autosave with a warning. Explicit `state save` replaces the saved set.
+

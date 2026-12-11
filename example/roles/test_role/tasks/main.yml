@@ -51,7 +51,7 @@
 #  ansible.builtin.file:
 #    xxx: "dd"
 
-- name: Create application directory
+- name: Create application directory {{ app_root }}
   ansible.builtin.file:
     path: "{{ app_root }}/{{ app_name }}-{{ inventory_hostname }}"
     mode: "0750"

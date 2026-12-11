@@ -3,6 +3,22 @@
 All notable changes to this project are documented in this file.
 
 
+## [2.7.0] - 2026-12-10
+
+- Added saved breakpoints and watches with a startup restore prompt, clean sessions and state/clear commands.
+- Startup restore/list choices accept uppercase letters and the Russian keyboard equivalents (`к`/`К`, `д`/`Д`).
+- Enabled automatic saving of rule changes in clean sessions. Enter at startup preserves the previous file until rules are changed, then saves the current set, including newly added breakpoints.
+- Highlighted rejected inspector commands using the Ansible error color. Startup `l` displays saved breakpoints and watches in their usual list format.
+- Require `watch add EXPRESSION` when adding watches. Invalid watch subcommands display a highlighted usage message.
+
+## [2.6.0] - 2026-12-10
+
+### Added
+
+- Command history retains the most recent 500 entries by default, configurable through `ANSIBLE_INSPECT_HISTORY_LIMIT`. Atomic saves merge concurrent sessions and trim older entries.
+- Persistent `~/.ansible/debug-history` with startup loading, exit saving, `history` filters, `!NUMBER` replay and an `ANSIBLE_INSPECT_HISTORY_FILE` path override. Concurrent sessions append under a file lock, and the file has mode `0600`.
+- `break when` conditional breakpoints and `break changed` expression tracking with host selection, independent snapshots, undefined transitions and `go` stops on evaluation errors.
+
 ## [2.5.0] - 2026-12-09
 
 ### Added

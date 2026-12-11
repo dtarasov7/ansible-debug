@@ -8,7 +8,12 @@ from __future__ import absolute_import, division, print_function
 
 __metaclass__ = type
 
+import atexit
+import fcntl
 import fnmatch
+import hashlib
+import datetime
+from copy import deepcopy
 import json
 import os
 import pprint
@@ -17,8 +22,10 @@ import shlex
 import shutil
 import sys
 import textwrap
+import tempfile
 import termios
 import tty
+from collections import deque
 from collections.abc import Mapping
 from unittest.mock import patch
 
@@ -28,10 +35,6 @@ try:
     import readline as _readline
 except ImportError:
     _readline = None
-else:
-    if hasattr(_readline, 'set_auto_history'):
-        _readline.set_auto_history(True)
-
 from ansible import constants as C
 from ansible import context
 from ansible.errors import AnsibleError
@@ -61,6 +64,7 @@ DOCUMENTATION = r'''
       - Previews built-in template results without writing the remote destination.
       - Executes dynamic include trees without intermediate task stops when requested.
       - Browses compiled and runtime-expanded tasks and selects exact task breakpoints.
+      - Stops on Jinja conditions or per-host expression changes with lookups disabled.
       - Explicitly executes one selected task with task-level no_log disabled.
       - Immediately displays skipped task and loop-item results with available reasons.
       - Optionally displays tasks excluded by tags, including dynamic include children.
@@ -69,17 +73,21 @@ DOCUMENTATION = r'''
       - Technical compatibility is ansible-core 2.12-2.13.
       - The primary tested version is ansible-core 2.13.13.
       - Run ansible-playbook with C(--step) to enable the inspector.
+      - Command history is saved in C(~/.ansible/debug-history).
+      - Override its path with C(ANSIBLE_INSPECT_HISTORY_FILE).
+      - C(ANSIBLE_INSPECT_HISTORY_LIMIT) sets the retained entry count (default 500).
       - Set C(ANSIBLE_INSPECT_SHOW_TAG_SKIPS=true) or use C(tag-skips on) to show tag exclusions.
 '''
 
 
 HIDDEN_VALUE = '*** HIDDEN ***'
 PATH_UNDEFINED = object()
-VERSION = '2.5.0'
+VERSION = '2.7.0'
 PRIMARY_TESTED_ANSIBLE_VERSION = '2.13.13'
 MINIMUM_ANSIBLE_VERSION = (2, 12)
 MAXIMUM_ANSIBLE_VERSION = (2, 14)
 _VERSION_DISPLAYED = False
+_DEBUG_SESSIONS = {}
 TEMPLATE_ACTIONS = (
     'template',
     'ansible.builtin.template',
@@ -106,6 +114,9 @@ HELP_TEXT = '''Commands:
 
   w                     show current task source again
 
+  history [TEXT|regex=PATTERN]
+                        show numbered command history, optionally filtered
+  !NUMBER               repeat a command from history
   hosts                 show play hosts selected by inventory and --limit
   vars | v | var [NAME|PATH|glob=PATTERN|regex=REGEXP|JINJA_EXPRESSION] [host=HOST] [depth=N]
                         show variables; secrets are masked by default
@@ -141,12 +152,18 @@ HELP_TEXT = '''Commands:
                         same, including secrets
   tag-skips [on|off]     show or hide tasks excluded by --tags/--skip-tags
   watch add EXPRESSION [host=HOST]
+  state list | state save | state forget | state clear
+  break clear | watch clear
   watch list | watch delete ID
                         manage expressions shown at every interactive stop
   tasks [tree] [host=HOST] [regex=REGEXP] [role=NAME] [tag=TAG]
                         browse reachable tasks; dynamic children appear at runtime
   break task REGEX | break role NAME | break tag TAG
   break pick TASK_ID
+  break when CONDITION [host=HOST]
+                        stop go when a Jinja condition is true
+  break changed EXPRESSION [host=HOST]
+                        stop go when an expression changes for a host
   break list | break delete ID
                         manage breakpoints used by go
 
@@ -167,11 +184,135 @@ Task failure prompt:
 
 FAILURE_HELP_TEXT = '''Failure commands:
 
+  history [TEXT|regex=PATTERN]  show numbered command history
+  !NUMBER                      repeat a command from history
+
   i | ignore           ignore this task failure and keep current step mode
   c | continue         ignore this task failure and disable normal task stops
   a | abort            keep the Ansible failure for affected hosts
 
   h | help | ?         show failure help'''
+
+
+
+_COMMAND_HISTORY = None
+
+
+class _CommandHistory:
+    """Keep session numbering stable and save a bounded, shared command history."""
+
+    def __init__(self, path, display):
+        self.path = os.path.realpath(os.path.expanduser(path))
+        self.display = display
+        self.owner_pid = os.getpid()
+        self.commands = []
+        self.needs_trim = False
+        try:
+            self.limit = int(os.environ.get('ANSIBLE_INSPECT_HISTORY_LIMIT', '500'))
+            if not 1 <= self.limit <= sys.maxsize:
+                raise ValueError()
+        except ValueError:
+            self.limit = 500
+            self.display.warning(
+                'ANSIBLE_INSPECT_HISTORY_LIMIT must be between 1 and %d. Using 500.'
+                % sys.maxsize
+            )
+        try:
+            self.commands, self.needs_trim = self._read_file()
+        except (OSError, UnicodeError) as exc:
+            self.display.warning('Cannot load command history %s: %s' % (self.path, to_text(exc)))
+        self.saved_count = len(self.commands)
+        if _readline is not None:
+            if hasattr(_readline, 'set_auto_history'):
+                _readline.set_auto_history(False)
+            _readline.clear_history()
+            for command in self.commands:
+                _readline.add_history(command)
+        atexit.register(self.save)
+
+    def add(self, command):
+        self.commands.append(command)
+        if _readline is not None:
+            _readline.add_history(command)
+
+    def resolve(self, reference):
+        if not re.fullmatch(r'![0-9]+', reference):
+            raise ValueError('use !NUMBER to repeat a command')
+        number = int(reference[1:])
+        if number < 1 or number > len(self.commands):
+            raise ValueError('history command %d is unavailable' % number)
+        return self.commands[number - 1]
+
+    def _read_file(self):
+        """Read only the retained tail and report whether the file needs trimming."""
+        commands = deque(maxlen=self.limit)
+        count = 0
+        try:
+            with open(self.path, 'r', encoding='utf-8') as history_file:
+                for line in history_file:
+                    command = line.rstrip('\r\n')
+                    if command.strip():
+                        commands.append(command)
+                        count += 1
+        except FileNotFoundError:
+            pass  # The first session starts with an empty history.
+        return list(commands), count > self.limit
+
+    def save(self):
+        if os.getpid() != self.owner_pid:
+            return
+        if not self.needs_trim and self.saved_count == len(self.commands):
+            return
+        temporary_path = None
+        try:
+            directory = os.path.dirname(self.path)
+            os.makedirs(directory, mode=0o700, exist_ok=True)
+            descriptor = os.open(self.path + '.lock', os.O_CREAT | os.O_RDWR, 0o600)
+            with os.fdopen(descriptor, 'r+b') as lock_file:
+                fcntl.flock(lock_file, fcntl.LOCK_EX)
+                os.fchmod(lock_file.fileno(), 0o600)
+                existing, _ = self._read_file()
+                retained = deque(existing, maxlen=self.limit)
+                retained.extend(self.commands[self.saved_count:])
+                descriptor, temporary_path = tempfile.mkstemp(
+                    prefix='.' + os.path.basename(self.path) + '.',
+                    dir=directory,
+                )
+                with os.fdopen(descriptor, 'wb', buffering=0) as history_file:
+                    os.fchmod(history_file.fileno(), 0o600)
+                    data = ('\n'.join(retained) + '\n').encode('utf-8')
+                    position = 0
+                    while position < len(data):
+                        written = history_file.write(data[position:])
+                        if not written:
+                            raise OSError('history write made no progress')
+                        position += written
+                    os.fsync(history_file.fileno())
+                os.replace(temporary_path, self.path)
+                temporary_path = None
+                self.saved_count = len(self.commands)
+                self.needs_trim = False
+        except (OSError, UnicodeError) as exc:
+            self.display.warning('Cannot save command history %s: %s' % (self.path, to_text(exc)))
+        finally:
+            if temporary_path is not None:
+                try:
+                    os.unlink(temporary_path)
+                except OSError as exc:
+                    self.display.warning(
+                        'Cannot remove temporary command history %s: %s'
+                        % (temporary_path, to_text(exc))
+                    )
+
+
+def _get_command_history(display):
+    global _COMMAND_HISTORY
+    if _COMMAND_HISTORY is None:
+        _COMMAND_HISTORY = _CommandHistory(
+            os.environ.get('ANSIBLE_INSPECT_HISTORY_FILE', '~/.ansible/debug-history'),
+            display,
+        )
+    return _COMMAND_HISTORY
 
 
 def _key_contains_secret(key):
@@ -286,6 +427,16 @@ def _normalize_value(value, mask_secrets=False, active_ids=None, max_depth=None,
     return value
 
 
+
+def _snapshot_breakpoint_value(value):
+    """Materialize a detached value, propagating lazy evaluation errors."""
+    if isinstance(value, Mapping):
+        return {key: _snapshot_breakpoint_value(value[key]) for key in value}
+    if isinstance(value, (list, tuple)):
+        return [_snapshot_breakpoint_value(item) for item in value]
+    return deepcopy(value)
+
+
 def _mask_secrets(value, active_ids=None):
     """Return a recursively masked copy without modifying Ansible variables.
 
@@ -377,6 +528,8 @@ class StrategyModule(LinearStrategy):
             self._display.display('inspect_step version %s' % VERSION)
             self._check_ansible_version()
             _VERSION_DISPLAYED = True
+        if self._step:
+            _get_command_history(self._display)
         self._inspect_hosts_by_task = {}
         self._inspect_host_states = {}
         self._inspect_failure_actions = {}
@@ -591,7 +744,7 @@ class StrategyModule(LinearStrategy):
     def _set_tag_skips(self, parts):
         """Toggle diagnostics for future tag exclusions without replaying history."""
         if len(parts) > 2 or (len(parts) == 2 and parts[1].lower() not in ('on', 'off')):
-            self._display.display('Usage: tag-skips [on|off]')
+            self._command_error('Usage: tag-skips [on|off]')
             return
         if len(parts) == 2:
             self._inspect_show_tag_skips = parts[1].lower() == 'on'
@@ -745,6 +898,8 @@ class StrategyModule(LinearStrategy):
 
         Args / Параметры:
             task (Task): Candidate task. / Проверяемая task.
+            hosts (list or None): Hosts active for this task. / Активные hosts task.
+            task_vars_by_host (dict or None): Shared context cache. / Общий cache.
 
         Returns / Возвращает:
             bool: Whether the task is a supported dynamic include. /
@@ -1109,6 +1264,41 @@ class StrategyModule(LinearStrategy):
         task = self._task_with_no_log_override(task, host=host, consume=True)
         return super(StrategyModule, self)._queue_task(host, task, task_vars, play_context)
 
+    def _command_error(self, message):
+        """Highlight rejected input using the configured Ansible error color."""
+        self._display.display(message, color=C.COLOR_ERROR)
+
+    def _read_command(self, prompt):
+        """Read, record and expand commands for both interactive inspector prompts."""
+        history = _get_command_history(self._display)
+        while True:
+            command = self._display.prompt(prompt).strip()
+            if not command:
+                return command
+            if command.startswith('!'):
+                try:
+                    command = history.resolve(command).strip()
+                except ValueError as exc:
+                    self._command_error('Invalid history reference: %s' % to_text(exc))
+                    continue
+                self._display.display(command)
+            history.add(command)
+            parts = command.split(None, 1)
+            if parts[0].lower() != 'history':
+                return command
+            selector = parts[1] if len(parts) == 2 else ''
+            try:
+                pattern = re.compile(selector[6:]) if selector.startswith('regex=') else None
+            except re.error as exc:
+                self._command_error('Invalid history regexp: %s' % to_text(exc))
+                continue
+            lines = [
+                '%5d  %s' % (number, item)
+                for number, item in enumerate(history.commands, 1)
+                if (pattern.search(item) if pattern is not None else selector in item)
+            ]
+            self._display_paged('\n'.join(lines) if lines else 'No matching history commands')
+
     def _prompt_after_failure(self, task, failed_host):
         """Ask how to handle an unignored failure for the current lockstep task.
 
@@ -1135,7 +1325,7 @@ class StrategyModule(LinearStrategy):
 
         while True:
             try:
-                response = self._display.prompt('\ninspect-failure> ').strip().lower()
+                response = self._read_command('\ninspect-failure> ').lower()
             except EOFError:
                 self._display.warning('End of input; keeping the Ansible failure')
                 return 'abort'
@@ -1154,7 +1344,7 @@ class StrategyModule(LinearStrategy):
                 self._display.display(FAILURE_HELP_TEXT)
                 continue
             if response:
-                self._display.display(
+                self._command_error(
                     "Unknown failure command '%s'. Type 'help' for commands." % response
                 )
 
@@ -1728,7 +1918,7 @@ class StrategyModule(LinearStrategy):
             if use_regex or use_glob:
                 if not pattern:
                     pattern_type = 'regexp' if use_regex else 'glob'
-                    self._display.display(
+                    self._command_error(
                         'Invalid variable %s: pattern is empty' % pattern_type
                     )
                     return
@@ -1765,7 +1955,7 @@ class StrategyModule(LinearStrategy):
                 )
                 if not path_root_found or value is PATH_UNDEFINED:
                     label = 'Variable path' if '.' in variable_selector else 'Variable'
-                    self._display.display(
+                    self._command_error(
                         "%s '%s' is undefined" % (label, variable_selector)
                     )
                     return
@@ -2370,7 +2560,7 @@ class StrategyModule(LinearStrategy):
 
         host = self._inventory.get_host(host_name)
         if host is None:
-            self._display.display("Host '%s' is undefined" % host_name)
+            self._command_error("Host '%s' is undefined" % host_name)
         return host
 
     def _vars_for_inspection_host(self, task, host, task_vars_by_host):
@@ -2976,6 +3166,209 @@ class StrategyModule(LinearStrategy):
                 max_depth=max_depth,
             )
 
+    def _debug_state_data(self):
+        points = []
+        for point in self._inspect_breakpoints:
+            record = {key: point[key] for key in ('type', 'value', 'host', 'locator')
+                      if key in point}
+            points.append(record)
+        return {'version': 1, 'context': self._inspect_state_context,
+                'saved_at': datetime.datetime.utcnow().isoformat() + 'Z',
+                'breakpoints': points,
+                'watches': [dict(expression=w['expression'], host=w['host'])
+                            for w in self._inspect_watches]}
+
+    def _save_debug_state(self, force=False):
+        path = getattr(self, '_inspect_state_path', None)
+        if path is None:
+            return
+        _DEBUG_SESSIONS[path] = (self._debug_state_data(), self._inspect_state_autosave)
+        if not force and not self._inspect_state_autosave:
+            return
+        temporary = None
+        try:
+            os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+            with open(path + '.lock', 'a') as lock:
+                os.chmod(path + '.lock', 0o600)
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                try:
+                    with open(path, 'rb') as previous:
+                        current = previous.read()
+                except FileNotFoundError:
+                    current = None
+                if not force and current != getattr(self, '_inspect_state_previous', None):
+                    self._inspect_state_autosave = False
+                    self._display.warning('Debug state changed in another session; use state save to replace it')
+                    return
+                data = self._debug_state_data()
+                descriptor, temporary = tempfile.mkstemp(dir=os.path.dirname(path))
+                with os.fdopen(descriptor, 'w', encoding='utf-8') as stream:
+                    json.dump(data, stream, ensure_ascii=False, indent=2)
+                    stream.write('\n')
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(temporary, path)
+                temporary = None
+                with open(path, 'rb') as saved:
+                    self._inspect_state_previous = saved.read()
+            self._inspect_state_autosave = True
+            _DEBUG_SESSIONS[path] = (data, True)
+        except (OSError, ValueError) as exc:
+            self._display.warning('Could not save debug state: %s' % to_text(exc))
+        finally:
+            if temporary is not None:
+                try:
+                    os.unlink(temporary)
+                except OSError as exc:
+                    self._display.warning('Could not remove state temporary file: %s' % exc)
+
+    def _restore_debug_state(self, data, task, hosts, task_vars_by_host):
+        for record in data.get('watches', []):
+            try:
+                if not isinstance(record['expression'], str) or not record['expression'].strip():
+                    raise ValueError('empty watch expression')
+                self._add_watch(record['expression'], record.get('host'))
+            except (KeyError, TypeError, ValueError) as exc:
+                self._display.warning('Invalid saved watch: %s' % exc)
+        for record in data.get('breakpoints', []):
+            try:
+                kind, value = record['type'], record['value']
+                if not isinstance(value, str):
+                    raise ValueError('invalid breakpoint value')
+                if kind in ('task', 'role', 'tag'):
+                    self._add_breakpoint(kind, value)
+                elif kind in ('when', 'changed'):
+                    point = dict(record, id=self._inspect_next_breakpoint_id, history={})
+                    self._inspect_next_breakpoint_id += 1
+                    self._inspect_breakpoints.append(point)
+                    if kind == 'changed':
+                        self._check_expression_breakpoint(point, task, hosts, task_vars_by_host)
+                elif kind == 'task-id':
+                    locator = record['locator']
+                    if not isinstance(locator, list) or len(locator) != 3:
+                        raise ValueError('invalid task locator')
+                    point = dict(record, id=self._inspect_next_breakpoint_id,
+                                 task_id=0, task_uuid=None, compiled=None)
+                    self._inspect_next_breakpoint_id += 1
+                    self._inspect_breakpoints.append(point)
+                else:
+                    raise ValueError('unknown breakpoint type')
+            except (KeyError, TypeError, ValueError) as exc:
+                self._display.warning('Invalid saved breakpoint: %s' % exc)
+        self._list_breakpoints()
+        self._list_watches()
+
+    def _start_debug_state(self, task, hosts, task_vars_by_host):
+        if getattr(self, '_inspect_state_started', False):
+            return
+        self._inspect_state_started = True
+        if not isinstance(getattr(getattr(self, '_inventory', None), '_sources', None), (list, tuple)):
+            return
+        basedir = os.path.realpath(self._loader.get_basedir())
+        playbook = context.CLIARGS.get('args', ())
+        identity = {'directory': basedir,
+                    'playbooks': [os.path.abspath(p) for p in playbook],
+                    'inventory': list(self._inventory._sources)}
+        self._inspect_state_context = identity
+        key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode('utf-8')).hexdigest()
+        directory = os.path.expanduser(os.environ.get(
+            'ANSIBLE_INSPECT_STATE_DIR', '~/.ansible/inspect-step/state'))
+        self._inspect_state_path = os.path.join(directory, key + '.json')
+        self._inspect_state_autosave = False
+        path = self._inspect_state_path
+        try:
+            with open(path, 'rb') as previous:
+                self._inspect_state_previous = previous.read()
+        except FileNotFoundError:
+            self._inspect_state_previous = None
+        except OSError as exc:
+            self._display.warning('Could not read debug state: %s' % exc)
+            return
+        if path in _DEBUG_SESSIONS:
+            data, autosave = _DEBUG_SESSIONS[path]
+            self._restore_debug_state(data, task, hosts, task_vars_by_host)
+            self._inspect_state_autosave = autosave
+            return
+        try:
+            with open(path, encoding='utf-8') as stream:
+                data = json.load(stream)
+            if data.get('version') != 1 or not isinstance(data.get('breakpoints'), list) or not isinstance(data.get('watches'), list):
+                raise ValueError('unsupported debug state format')
+        except FileNotFoundError:
+            self._inspect_state_autosave = True
+            return
+        except (OSError, ValueError, AttributeError) as exc:
+            self._display.warning('Could not load debug state: %s' % exc)
+            return
+        self._display.display('Saved debug state: %s\n%s breakpoints, %s watches; saved %s'
+                              % (path, len(data['breakpoints']), len(data['watches']),
+                                 data.get('saved_at', 'unknown')))
+        mode = os.environ.get('ANSIBLE_INSPECT_STATE_MODE', 'ask').lower()
+        while True:
+            try:
+                answer = ({'restore': 'r', 'clean': ''}[mode] if mode in ('restore', 'clean')
+                          else to_text(self._display.prompt(
+                              '[r] restore, [Enter] clean session, [l] list: ')).strip().lower())
+            except EOFError:
+                answer = ''
+            answer = {'к': 'r', 'д': 'l'}.get(answer, answer)
+            if answer == 'l':
+                points = [dict(record, id=number) for number, record
+                          in enumerate(data['breakpoints'], 1)]
+                watches = [dict(record, id=number) for number, record
+                           in enumerate(data['watches'], 1)]
+                try:
+                    self._list_breakpoints(points)
+                    self._list_watches(watches)
+                except (KeyError, TypeError, IndexError) as exc:
+                    self._command_error('Invalid saved rules: %s' % exc)
+                continue
+            if answer not in ('r', ''):
+                self._command_error('Invalid choice. Use r/к, l/д or Enter.')
+                continue
+            if answer == 'r':
+                self._restore_debug_state(data, task, hosts, task_vars_by_host)
+            else:
+                self._display.display(
+                    'Clean session: adding, deleting or clearing rules will replace '
+                    'the saved set automatically.'
+                )
+            self._inspect_state_autosave = True
+            break
+        _DEBUG_SESSIONS[path] = (self._debug_state_data(), self._inspect_state_autosave)
+
+    def _debug_state_command(self, command):
+        if command in ('break clear', 'watch clear', 'state clear'):
+            if command != 'watch clear':
+                self._inspect_breakpoints[:] = []
+            if command != 'break clear':
+                self._inspect_watches[:] = []
+            self._save_debug_state()
+            self._display.display('Debug rules cleared')
+        elif command == 'state save':
+            self._save_debug_state(force=True)
+        elif command == 'state forget':
+            path = getattr(self, '_inspect_state_path', None)
+            if path:
+                try:
+                    os.unlink(path)
+                except FileNotFoundError:
+                    self._display.display('No saved debug state')
+                except OSError as exc:
+                    self._display.warning('Could not remove debug state: %s' % exc)
+            self._inspect_state_autosave = False
+            if path:
+                _DEBUG_SESSIONS[path] = (self._debug_state_data(), False)
+        elif command == 'state list':
+            self._display.display('State file: %s; autosave=%s' % (
+                getattr(self, '_inspect_state_path', 'unavailable'),
+                getattr(self, '_inspect_state_autosave', False)))
+            self._list_breakpoints()
+            self._list_watches()
+        else:
+            return False
+        return True
+
     def _parse_watch_add(self, response):
         """Parse ``watch add EXPRESSION [host=HOST]``.
 
@@ -3014,14 +3407,17 @@ class StrategyModule(LinearStrategy):
         }
         self._inspect_next_watch_id += 1
         self._inspect_watches.append(watch)
+        self._save_debug_state()
         self._display.display('WATCH #%d added' % watch['id'])
 
-    def _list_watches(self):
-        if not self._inspect_watches:
+    def _list_watches(self, watches=None):
+        if watches is None:
+            watches = self._inspect_watches
+        if not watches:
             self._display.display('No watches are defined')
             return
         self._display.display('WATCHES')
-        for watch in self._inspect_watches:
+        for watch in watches:
             host_label = watch['host'] or '<inspection host>'
             self._display.display(
                 '  #%d host=%s: %s'
@@ -3032,9 +3428,10 @@ class StrategyModule(LinearStrategy):
         for watch in self._inspect_watches:
             if watch['id'] == watch_id:
                 self._inspect_watches.remove(watch)
+                self._save_debug_state()
                 self._display.display('WATCH #%d deleted' % watch_id)
                 return
-        self._display.display('Watch #%d is undefined' % watch_id)
+        self._command_error('Watch #%d is undefined' % watch_id)
 
     def _show_watches(self, task, inspect_host, task_vars_by_host):
         """Evaluate all watches at a task stop with lookup plugins disabled.
@@ -3065,7 +3462,7 @@ class StrategyModule(LinearStrategy):
                 % (watch['id'], host.get_name(), watch['expression'])
             )
             if not ok:
-                self._display.display('ERROR: %s' % value)
+                self._command_error('ERROR: %s' % value)
             elif isinstance(value, str):
                 self._display.display(to_text(value, errors='surrogate_then_replace'))
             else:
@@ -3138,7 +3535,81 @@ class StrategyModule(LinearStrategy):
         }
         self._inspect_next_breakpoint_id += 1
         self._inspect_breakpoints.append(breakpoint)
+        self._save_debug_state()
         self._display.display('BREAKPOINT #%d added' % breakpoint['id'])
+
+    def _add_expression_breakpoint(self, kind, definition, task, hosts, task_vars_by_host):
+        """Add a host-aware expression breakpoint and seed change history."""
+        if re.search(r'(?:^|\s)host=\s*$', definition):
+            raise ValueError('host name must not be empty')
+        expression, host_name = self._parse_eval_command('expression ' + definition)
+        if expression.startswith('{{') or expression.startswith('{%'):
+            raise ValueError('use a bare Jinja expression without {{ }} or {% %}')
+        if host_name is not None and self._resolve_inspection_host(host_name, None) is None:
+            raise ValueError('breakpoint host is unavailable')
+        breakpoint = {
+            'id': self._inspect_next_breakpoint_id,
+            'type': kind,
+            'value': expression,
+            'host': host_name,
+            'history': {},
+        }
+        self._inspect_next_breakpoint_id += 1
+        self._inspect_breakpoints.append(breakpoint)
+        self._save_debug_state()
+        self._display.display('BREAKPOINT #%d added' % breakpoint['id'])
+        if kind == 'changed':
+            self._check_expression_breakpoint(breakpoint, task, hosts, task_vars_by_host)
+
+    def _check_expression_breakpoint(self, breakpoint, task, hosts, task_vars_by_host):
+        """Evaluate every selected host and update independent change snapshots."""
+        expression = breakpoint['value']
+        if breakpoint['type'] == 'when':
+            template = '{{ true if (%s) else false }}' % expression
+        else:
+            template = (
+                '{% set _inspect_breakpoint_value = (' + expression + ') %}'
+                "{{ {'defined': _inspect_breakpoint_value is defined, "
+                "'value': _inspect_breakpoint_value | default(none)} }}"
+            )
+        matched = False
+        for host in hosts:
+            host_name = host.get_name()
+            if breakpoint['host'] is not None and breakpoint['host'] != host_name:
+                continue
+            try:
+                task_vars = self._vars_for_inspection_host(task, host, task_vars_by_host)
+                # Also block nested lookups through hostvars on older engines.
+                with patch.object(lookup_loader, 'get', side_effect=AnsibleError(
+                    'Lookups are disabled for expression breakpoints.'
+                )):
+                    ok, value = self._evaluate_expression(template, task_vars)
+                    if not ok:
+                        raise AnsibleError(value)
+                    value = _snapshot_breakpoint_value(value)
+                if breakpoint['type'] == 'when':
+                    if not isinstance(value, bool):
+                        raise AnsibleError('condition did not produce a boolean')
+                    hit = value
+                    reason = 'condition is true'
+                else:
+                    history = breakpoint['history']
+                    hit = host_name in history and not self._values_equal([history[host_name], value])
+                    history[host_name] = value
+                    reason = 'expression changed'
+                if hit:
+                    matched = True
+                    self._display.display(
+                        'BREAKPOINT #%d [%s]: %s'
+                        % (breakpoint['id'], host_name, reason)
+                    )
+            except Exception as exc:
+                matched = True
+                self._display.display(
+                    'BREAKPOINT #%d [%s] ERROR: %s'
+                    % (breakpoint['id'], host_name, to_text(exc))
+                )
+        return matched
 
     def _add_task_catalog_breakpoint(self, task_id):
         """Add an exact UUID breakpoint selected from the visible task catalog."""
@@ -3156,21 +3627,29 @@ class StrategyModule(LinearStrategy):
             'compiled': None,
             'task_id': task_id,
             'task_uuid': entry['uuid'],
+            'locator': [entry['path'], entry['name'], entry['action']],
         }
         self._inspect_next_breakpoint_id += 1
         self._inspect_breakpoints.append(breakpoint)
+        self._save_debug_state()
         self._display.display(
             'BREAKPOINT #%d added for task [%03d] %s'
             % (breakpoint['id'], task_id, entry['name'])
         )
 
-    def _list_breakpoints(self):
-        if not self._inspect_breakpoints:
+    def _list_breakpoints(self, breakpoints=None):
+        if breakpoints is None:
+            breakpoints = self._inspect_breakpoints
+        if not breakpoints:
             self._display.display('No breakpoints are defined')
             return
         self._display.display('BREAKPOINTS')
-        for breakpoint in self._inspect_breakpoints:
+        for breakpoint in breakpoints:
             if breakpoint['type'] == 'task-id':
+                if breakpoint.get('task_uuid') is None:
+                    self._display.display('  #%d task pending source match: %s %s' % (
+                        breakpoint['id'], breakpoint['value'], breakpoint['locator'][0]))
+                    continue
                 self._display.display(
                     '  #%d task-id: [%03d] %s'
                     % (
@@ -3182,21 +3661,28 @@ class StrategyModule(LinearStrategy):
             else:
                 self._display.display(
                     '  #%d %s: %s'
-                    % (breakpoint['id'], breakpoint['type'], breakpoint['value'])
+                    % (
+                        breakpoint['id'], breakpoint['type'],
+                        breakpoint['value'] + (
+                            ' host=' + breakpoint['host']
+                            if breakpoint.get('host') is not None else ''
+                        ),
+                    )
                 )
 
     def _delete_breakpoint(self, breakpoint_id):
         for breakpoint in self._inspect_breakpoints:
             if breakpoint['id'] == breakpoint_id:
                 self._inspect_breakpoints.remove(breakpoint)
+                self._save_debug_state()
                 self._display.display('BREAKPOINT #%d deleted' % breakpoint_id)
                 return
-        self._display.display('Breakpoint #%d is undefined' % breakpoint_id)
+        self._command_error('Breakpoint #%d is undefined' % breakpoint_id)
 
-    def _matching_breakpoints(self, task):
-        """Return every configured breakpoint matching a task, role, or tag.
+    def _matching_breakpoints(self, task, hosts=None, task_vars_by_host=None):
+        """Return matching task selectors and host-aware expression breakpoints.
 
-        RU: Возвращает все breakpoints, совпавшие с task, role или tag.
+        RU: Возвращает совпавшие selectors task и выражения для hosts.
 
         Args / Параметры:
             task (Task): Candidate task. / Проверяемая task.
@@ -3213,9 +3699,18 @@ class StrategyModule(LinearStrategy):
         task_tags = set(to_text(tag) for tag in (task.tags or []))
         task_name = task.get_name()
         for breakpoint in self._inspect_breakpoints:
-            if (
+            if breakpoint['type'] in ('when', 'changed'):
+                if self._check_expression_breakpoint(
+                    breakpoint, task, hosts or [],
+                    task_vars_by_host if task_vars_by_host is not None else {},
+                ):
+                    matches.append(breakpoint)
+            elif (
                 breakpoint['type'] == 'task-id'
-                and breakpoint['task_uuid'] == task._uuid
+                and (breakpoint['task_uuid'] == task._uuid or (
+                    breakpoint.get('locator') == [to_text(task.get_path()),
+                                                  to_text(task.get_name()), task.action]
+                    and breakpoint['task_uuid'] is None))
             ):
                 matches.append(breakpoint)
             elif breakpoint['type'] == 'task' and breakpoint['compiled'].search(task_name):
@@ -3286,8 +3781,11 @@ class StrategyModule(LinearStrategy):
                 '\nRUN ALL COMPLETE: %s' % include_scope['name']
             )
 
+        hosts = self._hosts_for_task(task, host=host)
+        task_vars_by_host = {}
+        self._start_debug_state(task, hosts, task_vars_by_host)
         if self._inspect_go:
-            matching_breakpoints = self._matching_breakpoints(task)
+            matching_breakpoints = self._matching_breakpoints(task, hosts, task_vars_by_host)
             if not matching_breakpoints:
                 return True
             self._inspect_go = False
@@ -3298,11 +3796,9 @@ class StrategyModule(LinearStrategy):
 
         # EN: One prompt controls the complete lockstep host batch, not one host at a time.
         # RU: Один prompt управляет всей lockstep-группой hosts, а не отдельным host.
-        hosts = self._hosts_for_task(task, host=host)
         inspect_host = hosts[0] if hosts else None
         # EN: Host variables are loaded lazily because facts/hostvars can be very large.
         # RU: Variables hosts загружаются лениво, так как facts/hostvars могут быть огромны.
-        task_vars_by_host = {}
         task_vars = self._vars_for_inspection_host(task, inspect_host, task_vars_by_host)
 
         self._display.display('\nINSPECT TASK: %s' % task.get_name())
@@ -3321,7 +3817,7 @@ class StrategyModule(LinearStrategy):
 
         while True:
             try:
-                response = self._display.prompt('\ninspect-step> ').strip()
+                response = self._read_command('\ninspect-step> ')
             except EOFError:
                 self._display.warning('End of input; task skipped')
                 self._show_operator_skip(task, hosts, 'End of input at the inspector prompt')
@@ -3330,6 +3826,8 @@ class StrategyModule(LinearStrategy):
             command = response.lower()
             parts = response.split()
             verb = parts[0].lower() if parts else ''
+            if self._debug_state_command(command):
+                continue
             if command in ('r', 'run'):
                 self._display.display('\nRUN: %s' % task.get_name())
                 return True
@@ -3392,7 +3890,7 @@ class StrategyModule(LinearStrategy):
                 continue
             if verb == 'when':
                 if len(parts) > 2:
-                    self._display.display('Usage: when [HOST|all]')
+                    self._command_error('Usage: when [HOST|all]')
                     continue
                 target = parts[1] if len(parts) == 2 else None
                 self._show_when(
@@ -3413,10 +3911,10 @@ class StrategyModule(LinearStrategy):
                         self._parse_loop_item_command(response)
                     )
                 except ValueError as exc:
-                    self._display.display(
+                    self._command_error(
                         'Invalid loop item command: %s' % to_text(exc)
                     )
-                    self._display.display(
+                    self._command_error(
                         'Usage: loop eval ITEM JINJA_EXPRESSION [host=HOST] | '
                         'loop when|args|template ITEM [host=HOST]'
                     )
@@ -3435,8 +3933,8 @@ class StrategyModule(LinearStrategy):
                 try:
                     target, max_depth = self._parse_host_depth_options(parts[1:])
                 except ValueError as exc:
-                    self._display.display('Invalid loop options: %s' % to_text(exc))
-                    self._display.display('Usage: %s [HOST|all] [depth=N]' % verb)
+                    self._command_error('Invalid loop options: %s' % to_text(exc))
+                    self._command_error('Usage: %s [HOST|all] [depth=N]' % verb)
                     continue
                 self._show_loop_preview(
                     task,
@@ -3452,8 +3950,8 @@ class StrategyModule(LinearStrategy):
                 try:
                     target, max_depth = self._parse_host_depth_options(parts[1:])
                 except ValueError as exc:
-                    self._display.display('Invalid result options: %s' % to_text(exc))
-                    self._display.display('Usage: %s [HOST|all] [depth=N]' % verb)
+                    self._command_error('Invalid result options: %s' % to_text(exc))
+                    self._command_error('Usage: %s [HOST|all] [depth=N]' % verb)
                     continue
                 self._show_last_result(
                     target,
@@ -3466,8 +3964,8 @@ class StrategyModule(LinearStrategy):
                 try:
                     expression, show_diff = self._parse_eval_all_command(response)
                 except ValueError as exc:
-                    self._display.display('Invalid eval-all command: %s' % to_text(exc))
-                    self._display.display(
+                    self._command_error('Invalid eval-all command: %s' % to_text(exc))
+                    self._command_error(
                         'Usage: eval-all JINJA_EXPRESSION [diff=true]'
                     )
                     continue
@@ -3483,10 +3981,10 @@ class StrategyModule(LinearStrategy):
                 try:
                     expression, host_name = self._parse_eval_command(response)
                 except ValueError as exc:
-                    self._display.display(
+                    self._command_error(
                         'Invalid eval-lookup command: %s' % to_text(exc)
                     )
-                    self._display.display(
+                    self._command_error(
                         'Usage: eval-lookup JINJA_EXPRESSION [host=HOST]'
                     )
                     continue
@@ -3510,8 +4008,8 @@ class StrategyModule(LinearStrategy):
                 try:
                     expression, host_name = self._parse_eval_command(response)
                 except ValueError as exc:
-                    self._display.display('Invalid eval command: %s' % to_text(exc))
-                    self._display.display(
+                    self._command_error('Invalid eval command: %s' % to_text(exc))
+                    self._command_error(
                         'Usage: eval JINJA_EXPRESSION [host=HOST]'
                     )
                     continue
@@ -3538,19 +4036,22 @@ class StrategyModule(LinearStrategy):
                     try:
                         watch_id = int(parts[2])
                     except ValueError:
-                        self._display.display('Watch ID must be an integer')
+                        self._command_error('Watch ID must be an integer')
                     else:
                         self._delete_watch(watch_id)
                     continue
-                if len(parts) >= 3 and parts[1].lower() == 'add':
+                if len(parts) >= 2 and parts[1].lower() == 'add':
+                    if len(parts) == 2 and parts[1].lower() == 'add':
+                        self._command_error('Invalid watch command: expression is required')
+                        continue
                     try:
                         expression, host_name = self._parse_watch_add(response)
                     except ValueError as exc:
-                        self._display.display('Invalid watch command: %s' % to_text(exc))
+                        self._command_error('Invalid watch command: %s' % to_text(exc))
                     else:
                         self._add_watch(expression, host_name)
                     continue
-                self._display.display(
+                self._command_error(
                     'Usage: watch add EXPRESSION [host=HOST] | '
                     'watch list | watch delete ID'
                 )
@@ -3559,8 +4060,8 @@ class StrategyModule(LinearStrategy):
                 try:
                     task_options = self._parse_tasks_command(response)
                 except ValueError as exc:
-                    self._display.display('Invalid tasks command: %s' % to_text(exc))
-                    self._display.display(
+                    self._command_error('Invalid tasks command: %s' % to_text(exc))
+                    self._command_error(
                         'Usage: tasks [tree] [host=HOST] [regex=REGEXP] '
                         '[role=NAME] [tag=TAG]'
                     )
@@ -3575,7 +4076,7 @@ class StrategyModule(LinearStrategy):
                     try:
                         breakpoint_id = int(parts[2])
                     except ValueError:
-                        self._display.display('Breakpoint ID must be an integer')
+                        self._command_error('Breakpoint ID must be an integer')
                     else:
                         self._delete_breakpoint(breakpoint_id)
                     continue
@@ -3584,9 +4085,18 @@ class StrategyModule(LinearStrategy):
                         task_id = int(parts[2])
                         self._add_task_catalog_breakpoint(task_id)
                     except ValueError as exc:
-                        self._display.display(
+                        self._command_error(
                             'Invalid task breakpoint: %s' % to_text(exc)
                         )
+                    continue
+                if len(parts) >= 3 and parts[1].lower() in ('when', 'changed'):
+                    try:
+                        self._add_expression_breakpoint(
+                            parts[1].lower(), response.split(None, 2)[2],
+                            task, hosts, task_vars_by_host,
+                        )
+                    except ValueError as exc:
+                        self._command_error('Invalid breakpoint: %s' % to_text(exc))
                     continue
                 if len(parts) >= 3 and parts[1].lower() in ('task', 'role', 'tag'):
                     try:
@@ -3595,13 +4105,14 @@ class StrategyModule(LinearStrategy):
                         )
                         self._add_breakpoint(breakpoint_type, breakpoint_value)
                     except ValueError as exc:
-                        self._display.display(
+                        self._command_error(
                             'Invalid breakpoint: %s' % to_text(exc)
                         )
                     continue
-                self._display.display(
+                self._command_error(
                     'Usage: break pick TASK_ID | break task REGEX | break role NAME | '
-                    'break tag TAG | break list | break delete ID'
+                    'break tag TAG | break when CONDITION [host=HOST] | '
+                    'break changed EXPRESSION [host=HOST] | break list | break delete ID'
                 )
                 continue
             if verb in ('vars', 'vars!', 'v', 'v!', 'var', 'var!',
@@ -3611,8 +4122,8 @@ class StrategyModule(LinearStrategy):
                         parts[1:]
                     )
                 except ValueError as exc:
-                    self._display.display('Invalid vars options: %s' % to_text(exc))
-                    self._display.display(
+                    self._command_error('Invalid vars options: %s' % to_text(exc))
+                    self._command_error(
                         'Usage: %s [NAME|PATH|glob=PATTERN|regex=REGEXP|JINJA_EXPRESSION] '
                         '[host=HOST] [depth=N]' % verb
                     )
@@ -3644,8 +4155,8 @@ class StrategyModule(LinearStrategy):
                 try:
                     variable_name, value, host_name = self._parse_set_command(response)
                 except ValueError as exc:
-                    self._display.display('Invalid set command: %s' % to_text(exc))
-                    self._display.display('Usage: set NAME YAML_VALUE [host=HOST]')
+                    self._command_error('Invalid set command: %s' % to_text(exc))
+                    self._command_error('Usage: set NAME YAML_VALUE [host=HOST]')
                     continue
                 changed_hosts = self._set_variable(
                     task,
@@ -3669,20 +4180,20 @@ class StrategyModule(LinearStrategy):
                 try:
                     command_parts = shlex.split(response)
                 except ValueError as exc:
-                    self._display.display(
+                    self._command_error(
                         'Invalid %s command: %s' % (verb, to_text(exc))
                     )
                     continue
 
                 if verb == 'template':
                     if len(command_parts) not in (1, 2):
-                        self._display.display('Usage: template [HOST]')
+                        self._command_error('Usage: template [HOST]')
                         continue
                     local_path = None
                     host_name = command_parts[1] if len(command_parts) == 2 else None
                 else:
                     if len(command_parts) not in (2, 3):
-                        self._display.display('Usage: template-save LOCAL_PATH [HOST]')
+                        self._command_error('Usage: template-save LOCAL_PATH [HOST]')
                         continue
                     local_path = command_parts[1]
                     host_name = command_parts[2] if len(command_parts) == 3 else None
@@ -3706,4 +4217,4 @@ class StrategyModule(LinearStrategy):
                 continue
 
             if response:
-                self._display.display("Unknown command '%s'. Type 'help' for commands." % response)
+                self._command_error("Unknown command '%s'. Type 'help' for commands." % response)
